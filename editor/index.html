@@ -663,6 +663,8 @@ body {
 #studio #bootLabel { font: 650 15px/1.6 -apple-system, BlinkMacSystemFont, "Malgun Gothic", "Noto Sans CJK KR", sans-serif; color: var(--navy); margin: 22px 0 12px; }
 #studio #bootNote { font-size: 12.5px; line-height: 1.7; margin: 12px 0 0; }
 #studio #bootBar { height: 4px; border-radius: 2px; background: #d7e2fa; overflow: hidden; }
+#studio #bootNote a { display: block; margin-top: 14px; color: var(--blue); }
+#studio #bootNote small { display: block; margin-top: 10px; }
 #studio #bootFill { height: 100%; width: 0; background: var(--blue); }
 </style>
   </head>
@@ -901,10 +903,10 @@ body {
   const T = ko
     ? { get: '편집기를 내려받는 중', start: '편집기를 여는 중', once: '처음 한 번만 받습니다. 다음부터는 저장된 파일로 바로 열립니다.',
         old: '이 브라우저에서는 편집기를 열 수 없습니다. 최신 Chrome, Edge 또는 Safari에서 열어 주세요.',
-        net: '편집기를 내려받지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요.', retry: '다시 시도', home: 'Alkemy 소개 페이지로 이동' }
+        net: '편집기를 내려받지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요.', stop: '편집기를 시작하지 못했습니다. 다른 탭을 닫고 다시 시도하거나 단일 파일 버전으로 여세요.', alt: '단일 파일 버전 열기 (16.8MB)', retry: '다시 시도', home: 'Alkemy 소개 페이지로 이동' }
     : { get: 'Downloading the editor', start: 'Opening the editor', once: 'This happens once. After that it opens from a saved copy.',
         old: 'This browser cannot run the editor. Open this page in a current version of Chrome, Edge or Safari.',
-        net: 'The editor could not be downloaded. Check your connection and try again.', retry: 'Try again', home: 'Go to the Alkemy home page' };
+        net: 'The editor could not be downloaded. Check your connection and try again.', stop: 'The editor could not start. Close other tabs and try again, or open the single-file version.', alt: 'Open the single-file version (16.8 MB)', retry: 'Try again', home: 'Go to the Alkemy home page' };
 
   const label = $('bootLabel'), bar = $('bootBar'), fill = $('bootFill'), note = $('bootNote');
   label.textContent = T.get;
@@ -920,7 +922,7 @@ body {
     bar.setAttribute('aria-valuenow', pct);
   };
 
-  function fail(message) {
+  function fail(message, reason) {
     label.textContent = message;
     bar.hidden = true;
     note.textContent = '';
@@ -930,6 +932,14 @@ body {
     again.textContent = T.retry;
     again.onclick = () => location.reload();
     note.append(again);
+    if (reason) {
+      const alt = document.createElement('a');
+      alt.href = '../download/Alkemy-0.3.1.html';
+      alt.textContent = T.alt;
+      const detail = document.createElement('small');
+      detail.textContent = String(reason.message ? reason.name + ': ' + reason.message : reason).slice(0, 160);
+      note.append(alt, detail);
+    }
   }
 
   // Cached copy first, network second. Keeps the compressed bytes only.
@@ -958,13 +968,19 @@ body {
     return blob.arrayBuffer();
   }
 
-  const gunzip = (bytes) => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')));
-  const base64 = (blob) => new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result.slice(r.result.indexOf(',') + 1));
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(blob);
-  });
+  // Everything below stays in memory. Large temporary Blobs can fail where browser storage is limited.
+  function gunzip(bytes) {
+    const ds = new DecompressionStream('gzip'), w = ds.writable.getWriter();
+    w.write(bytes).catch(() => {});
+    w.close().catch(() => {});
+    return new Response(ds.readable);
+  }
+  function base64(u8) {
+    if (typeof u8.toBase64 === 'function') return u8.toBase64();
+    const out = [], step = 24576; // a multiple of 3, so the pieces join without padding
+    for (let i = 0; i < u8.length; i += step) out.push(btoa(String.fromCharCode.apply(null, u8.subarray(i, i + step))));
+    return out.join('');
+  }
 
   // Structure passed from the home page: #s=<SMILES or MOL>&n=<name>
   function incoming() {
@@ -995,14 +1011,14 @@ body {
     if (typeof DecompressionStream === 'undefined' || typeof Blob.prototype.stream !== 'function') return fail(T.old);
     let editor, wasm, worker;
     try { [editor, wasm, worker] = await Promise.all(PARTS.map(load)); }
-    catch (e) { console.error(e); return fail(T.net); }
+    catch (e) { console.error(e); return fail(T.net, e); }
     label.textContent = T.start;
     try {
-      const [editorText, wasmText, workerText] = await Promise.all([
-        gunzip(editor).text(), gunzip(wasm).blob().then(base64), gunzip(worker).text(),
+      const [editorText, wasmBytes, workerText] = await Promise.all([
+        gunzip(editor).text(), gunzip(wasm).arrayBuffer(), gunzip(worker).text(),
       ]);
-      const [wa, wb] = workerText.split('@@ALKEMY_WASM@@');
-      const workerData = await base64(new Blob([wa, wasmText, wb]));
+      const workerFull = workerText.replace('@@ALKEMY_WASM@@', () => base64(new Uint8Array(wasmBytes)));
+      const workerData = base64(new TextEncoder().encode(workerFull));
       const fixed = FIXES.reduce((code, [from, to]) => code.replace(from, () => to), editorText);
       const [ea, eb] = fixed.split('@@ALKEMY_WORKER@@');
       const script = document.createElement('script');
@@ -1015,9 +1031,10 @@ body {
         if (next) openIncoming(next).catch(console.error);
         if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
       }).observe($('load'), { attributes: true, attributeFilter: ['hidden'] });
+      script.onerror = () => fail(T.stop, 'script');
       script.src = url;
       document.body.append(script);
-    } catch (e) { console.error(e); fail(T.old); }
+    } catch (e) { console.error(e); fail(T.stop, e); }
   }
   start();
 })();
